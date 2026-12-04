@@ -708,6 +708,19 @@ local function append_method_if_exists(
 	return append_method(ctx, casing, method, anon_fn)
 end
 
+-- alien-horror fork: the module reports a malformed packet through this export
+-- instead of erroring inside the receive loop (see from_lir, 1Axen/Blink#102)
+local function append_on_invalid(ctx: Context)
+	local builder = ctx.builder
+	builder:append_indent()
+	builder:append("OnInvalid = function(callback: (player: Player?, err: string) -> ()): () \n")
+	builder:indent()
+	builder:append_line("OnInvalidCallback = callback")
+	builder:dedent()
+	builder:append_indent()
+	builder:append("end,\n")
+end
+
 local function casing_from_export(hhir: Hir, export: lir.Export): Casing
 	local file_id = id.file(export.decl.id)
 	local file_options = hhir.options[file_id]
@@ -737,6 +750,10 @@ local function gen_export(ctx: Context, export: lir.Export, name: string?)
 			append_method(ctx, casing, "step_replication", ctx.lir.client.step_replication)
 		elseif target == "server" then
 			append_method(ctx, casing, "step_replication", ctx.lir.server.step_replication)
+		end
+
+		if target ~= "types" then
+			append_on_invalid(ctx)
 		end
 
 		builder:append_line("exports = {")
@@ -933,18 +950,57 @@ local function from_lir(props: Props, target: compilation.Target): string
 
 	if target ~= "types" then
 		local target_fns = target == "client" and llir.client or llir.server
-		local signal_name = target == "client" and "OnClientEvent" or "OnServerEvent"
+		local is_client = target == "client"
+		local signal_name = is_client and "OnClientEvent" or "OnServerEvent"
 
 		local event_map: { [keyof<typeof(target_fns)>]: string } =
 			{ reliable_receive = RELIABLE_EVENT, unreliable_receive = UNRELIABLE_EVENT }
+		local receive_names: { [keyof<typeof(target_fns)>]: string } =
+			{ reliable_receive = "RECEIVE_RELIABLE", unreliable_receive = "RECEIVE_UNRELIABLE" }
+
+		-- alien-horror fork: each receive fn becomes a named local so its connection can
+		-- guard it with pcall. A malformed packet used to error() straight out of
+		-- OnServerEvent/OnClientEvent (1Axen/Blink#102); it is reported through the
+		-- OnInvalid export instead. The receive bodies themselves are unchanged.
+		for key, _ in event_map do
+			builder:append("local ")
+			builder:append(receive_names[key])
+			builder:append(" = ")
+			gen_anon_fn(ctx, (target_fns :: { [string]: any })[key])
+			builder:append("\n")
+		end
+
+		builder:append_line("local OnInvalidCallback: ((player: Player?, err: string) -> ())? = nil")
+
+		-- the client target receives without a player, so OnInvalid reports nil there
+		local player_argument = if is_client then "nil" else "player"
 
 		for key, event_global in event_map do
 			builder:append(event_global)
 			builder:append(".")
 			builder:append(signal_name)
-			builder:append(":Connect(")
-			gen_anon_fn(ctx, (target_fns :: { [string]: any })[key])
-			builder:append(")\n")
+			builder:append(":Connect(function(")
+			if not is_client then
+				builder:append("player: Player, ")
+			end
+			builder:append("packet_buffer: buffer, packet_unknowns: {unknown}): () \n")
+			builder:indent()
+
+			builder:append_indent()
+			builder:append("local ok, err = pcall(")
+			builder:append(receive_names[key])
+			if not is_client then
+				builder:append(", player")
+			end
+			builder:append(", packet_buffer, packet_unknowns)\n")
+
+			builder:append_indent()
+			builder:append("if not ok and OnInvalidCallback then OnInvalidCallback(")
+			builder:append(player_argument)
+			builder:append(", tostring(err)) end\n")
+
+			builder:dedent()
+			builder:append("end)\n")
 		end
 
 		if entry_options.manual_replication ~= true then
