@@ -63,6 +63,8 @@ type ExportsMap = { [DeclId]: Export? }
 type Side = "Server" | "Client"
 
 local MAX_EVENT_IDS = 256
+-- Packets kept per event while it has no listener yet. See build_event_receive.
+local QUEUE_LIMIT = 64
 
 local QUEUES = globals.queues_map
 local INCOMING = globals.incoming
@@ -369,7 +371,10 @@ local function build_event_on(
 			const queue_size = block:store(size_field)
 			block:if_single(condition.greater_than(queue_size, constant.zero), function(block: Builder)
 				local columns = block:store(projection.index(queue, constant.from_value("columns")))
-				const n_columns = (if event.data then #event.data else 0) + 1 -- player
+				-- The queue stores one column per listener parameter: player + data on the
+				-- server, data only on the client. Deriving this from event.data assumed
+				-- the server shape and made every client-side drain read a nil column.
+				const n_columns = #data_parameters
 
 				block:for_numeric(queue_size, function(block: Builder, row)
 					local values = table.create<<any>>(n_columns)
@@ -733,16 +738,27 @@ local function build_event_receive(ctx: Context, side: Side, block: fn.Builder, 
 	end
 
 	-- insert into queue
+	--
+	-- The queue is capped on both sides. It only holds packets that arrived
+	-- before a listener was registered, nothing rate-limits them there (the
+	-- app's limiter wraps the listener), and an event with no listener would let
+	-- one sender grow memory without bound. Excess packets are dropped.
 	local size_index = projection.index(queue, constant.from_value("size"))
-	local size = block:store(binary.add(size_index, constant.one))
-	local columns = block:store(projection.index(queue, constant.from_value("columns")))
-	block:store(size, size_index)
 
-	for index, value in values do
-		local column = projection.field(columns, constant.from_value(index))
-		local column_row = projection.field(column, size)
-		block:store(value, column_row)
+	local function insert(block: Builder)
+		local size = block:store(binary.add(size_index, constant.one))
+		local columns = block:store(projection.index(queue, constant.from_value("columns")))
+		block:store(size, size_index)
+
+		for index, value in values do
+			local column = projection.field(columns, constant.from_value(index))
+			local column_row = projection.field(column, size)
+			block:store(value, column_row)
+		end
 	end
+
+	local has_room = condition.less_than(size_index, constant.from_value(QUEUE_LIMIT))
+	block:if_single(has_room, insert)
 end
 
 local function build_function(ctx: Context, decl: Function, event_id: number): FunctionExport
