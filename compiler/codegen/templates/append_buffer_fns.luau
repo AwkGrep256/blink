@@ -25,7 +25,7 @@ local function allocate(bytes: number)
 
 	if in_use > out_length then
 		while in_use > out_length do
-			out_length *= 1.5
+			out_length = math.ceil(out_length * 1.5)
 		end
 
 		local buf = buffer.create(out_length)

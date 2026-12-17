@@ -36,6 +36,14 @@ local function build_read(props: ReadProps, block: Builder, _: Unknown, into: Wr
 	local byte_register = numeral.read(props, block, FORMAT)
 	local value_register = (into or block:reserve())
 
+	-- Tag 0 is nil and tag 1 is present; any other byte is a malformed
+	-- packet, not a silent nil.
+	local invalid_tag = condition.greater_than(byte_register, constant.one)
+	block:if_single(invalid_tag, function(block)
+		local message = library.string.format("Invalid unknown tag: %d", byte_register)
+		block:call(library.error_rvalue(message))
+	end)
+
 	local exists = condition.equals(byte_register, constant.one)
 	block:if_single(exists, function(block)
 		local unknown_cursor = globals.incoming.unknown_cursor
